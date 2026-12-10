@@ -18,6 +18,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -31,11 +32,17 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.openhab.binding.remoteopenhab.internal.handler.RemoteopenhabBridgeHandler;
+import org.openhab.binding.remoteopenhab.internal.handler.RemoteopenhabEdgeBridgeHandler;
 import org.openhab.binding.remoteopenhab.internal.handler.RemoteopenhabThingHandler;
+import org.openhab.binding.remoteopenhab.internal.handler.RemoteopenhabUplinkHandler;
+import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelAdapter;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.i18n.LocaleProvider;
 import org.openhab.core.i18n.TranslationProvider;
 import org.openhab.core.io.net.http.HttpClientFactory;
+import org.openhab.core.io.net.http.WebSocketFactory;
+import org.openhab.core.storage.Storage;
+import org.openhab.core.storage.StorageService;
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingTypeUID;
@@ -67,10 +74,14 @@ import jakarta.ws.rs.client.ClientBuilder;
 @Component(service = ThingHandlerFactory.class, configurationPid = "binding.remoteopenhab")
 public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
 
+    private static final String UPLINK_KEY_STORAGE_NAME = "org.openhab.binding.remoteopenhab.uplink";
+
     private static final Set<ThingTypeUID> SUPPORTED_THING_TYPES_UIDS = Stream
-            .concat(RemoteopenhabBindingConstants.SUPPORTED_BRIDGE_TYPES_UIDS.stream(),
-                    RemoteopenhabBindingConstants.SUPPORTED_THING_TYPES_UIDS.stream())
-            .collect(Collectors.toSet());
+            .of(RemoteopenhabBindingConstants.SUPPORTED_BRIDGE_TYPES_UIDS.stream(),
+                    RemoteopenhabBindingConstants.SUPPORTED_THING_TYPES_UIDS.stream(),
+                    Stream.of(RemoteopenhabBindingConstants.BRIDGE_TYPE_EDGE,
+                            RemoteopenhabBindingConstants.THING_TYPE_UPLINK))
+            .flatMap(Function.identity()).collect(Collectors.toSet());
 
     private final Logger logger = LoggerFactory.getLogger(RemoteopenhabHandlerFactory.class);
 
@@ -83,6 +94,9 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
     private final Gson jsonParser;
     private final TranslationProvider i18nProvider;
     private final LocaleProvider localeProvider;
+    private final WebSocketFactory webSocketFactory;
+    private final Storage<String> uplinkKeyStorage;
+    private final RemoteopenhabTunnelAdapter tunnelAdapter;
 
     private HttpClient httpClientTrustingCert;
 
@@ -92,7 +106,9 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
             final @Reference RemoteopenhabChannelTypeProvider channelTypeProvider,
             final @Reference RemoteopenhabStateDescriptionOptionProvider stateDescriptionProvider,
             final @Reference RemoteopenhabCommandDescriptionOptionProvider commandDescriptionProvider,
-            final @Reference TranslationProvider i18nProvider, final @Reference LocaleProvider localeProvider) {
+            final @Reference TranslationProvider i18nProvider, final @Reference LocaleProvider localeProvider,
+            final @Reference WebSocketFactory webSocketFactory, final @Reference StorageService storageService,
+            final @Reference RemoteopenhabTunnelAdapter tunnelAdapter) {
         this.httpClient = httpClientFactory.getCommonHttpClient();
         this.clientBuilder = clientBuilder;
         this.eventSourceFactory = eventSourceFactory;
@@ -102,6 +118,10 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
         this.jsonParser = new GsonBuilder().setFieldNamingPolicy(FieldNamingPolicy.IDENTITY).create();
         this.i18nProvider = i18nProvider;
         this.localeProvider = localeProvider;
+        this.webSocketFactory = webSocketFactory;
+        this.uplinkKeyStorage = storageService.getStorage(UPLINK_KEY_STORAGE_NAME,
+                RemoteopenhabHandlerFactory.class.getClassLoader());
+        this.tunnelAdapter = tunnelAdapter;
 
         SslContextFactory.Client sslContextFactory = new SslContextFactory.Client();
         try {
@@ -186,7 +206,9 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
     @Override
     public @Nullable Thing createThing(ThingTypeUID thingTypeUID, Configuration configuration,
             @Nullable ThingUID thingUID, @Nullable ThingUID bridgeUID) {
-        if (thingTypeUID.equals(RemoteopenhabBindingConstants.BRIDGE_TYPE_SERVER)) {
+        if (thingTypeUID.equals(RemoteopenhabBindingConstants.BRIDGE_TYPE_SERVER)
+                || thingTypeUID.equals(RemoteopenhabBindingConstants.BRIDGE_TYPE_EDGE)
+                || thingTypeUID.equals(RemoteopenhabBindingConstants.THING_TYPE_UPLINK)) {
             return super.createThing(thingTypeUID, configuration, thingUID, null);
         } else if (RemoteopenhabBindingConstants.SUPPORTED_THING_TYPES_UIDS.contains(thingTypeUID)) {
             ThingUID newThingUID;
@@ -211,6 +233,11 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
             return new RemoteopenhabBridgeHandler((Bridge) thing, httpClient, httpClientTrustingCert, clientBuilder,
                     eventSourceFactory, channelTypeProvider, stateDescriptionProvider, commandDescriptionProvider,
                     jsonParser, i18nProvider, localeProvider);
+        } else if (thingTypeUID.equals(RemoteopenhabBindingConstants.BRIDGE_TYPE_EDGE)) {
+            return new RemoteopenhabEdgeBridgeHandler((Bridge) thing, tunnelAdapter);
+        } else if (thingTypeUID.equals(RemoteopenhabBindingConstants.THING_TYPE_UPLINK)) {
+            return new RemoteopenhabUplinkHandler(thing, webSocketFactory.getCommonWebSocketClient(), uplinkKeyStorage,
+                    jsonParser);
         } else if (RemoteopenhabBindingConstants.SUPPORTED_THING_TYPES_UIDS.contains(thingTypeUID)) {
             return new RemoteopenhabThingHandler(thing);
         }

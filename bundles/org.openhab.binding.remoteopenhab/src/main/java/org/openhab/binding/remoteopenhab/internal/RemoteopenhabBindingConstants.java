@@ -30,7 +30,9 @@ public class RemoteopenhabBindingConstants {
 
     // List of all Thing Type UIDs
     public static final ThingTypeUID BRIDGE_TYPE_SERVER = new ThingTypeUID(BINDING_ID, "server");
+    public static final ThingTypeUID BRIDGE_TYPE_EDGE = new ThingTypeUID(BINDING_ID, "edge");
     public static final ThingTypeUID THING_TYPE_THING = new ThingTypeUID(BINDING_ID, "thing");
+    public static final ThingTypeUID THING_TYPE_UPLINK = new ThingTypeUID(BINDING_ID, "uplink");
 
     // All supported Bridge types
     public static final Set<ThingTypeUID> SUPPORTED_BRIDGE_TYPES_UIDS = Set.of(BRIDGE_TYPE_SERVER);
@@ -40,4 +42,10 @@ public class RemoteopenhabBindingConstants {
 
     // List of all channel types
     public static final String CHANNEL_TYPE_TRIGGER = "trigger";
+
+    // List of all Thing properties
+    public static final String PROPERTY_FINGERPRINT = "fingerprint";
+    public static final String PROPERTY_PUBLIC_KEY = "publicKey";
+    public static final String PROPERTY_EDGE_INSTANCE_ID = "edgeInstanceId";
+    public static final String PROPERTY_EDGE_VERSION = "edgeVersion";
 }

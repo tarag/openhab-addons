@@ -108,6 +108,25 @@
 		</config-description>
 	</bridge-type>
 
+	<bridge-type id="edge">
+		<label>Remote openHAB Edge Server</label>
+		<description>A remote openHAB server which connects by itself to this server, for example because it is located
+			behind
+			a NAT or a firewall. The remote server must have a "Central openHAB Server Connection" thing pointing to
+			this server.</description>
+
+		<representation-property>publicKey</representation-property>
+
+		<config-description>
+			<parameter name="publicKey" type="text" required="true">
+				<label>Edge Server Public Key</label>
+				<description>The public key identifying the remote openHAB server. It is displayed in the properties of the
+					"Central
+					openHAB Server Connection" thing of the remote server.</description>
+			</parameter>
+		</config-description>
+	</bridge-type>
+
 	<thing-type id="thing">
 		<supported-bridge-type-refs>
 			<bridge-type-ref id="server"/>
@@ -131,6 +150,23 @@
 					the remote thing.</description>
 				<default>true</default>
 				<advanced>true</advanced>
+			</parameter>
+		</config-description>
+	</thing-type>
+
+	<thing-type id="uplink">
+		<label>Central openHAB Server Connection</label>
+		<description>An outgoing connection from this server to a central openHAB server. The central server must approve
+			this
+			server, identified by the fingerprint displayed in the thing properties, as a "Remote openHAB Edge Server".</description>
+
+		<config-description>
+			<parameter name="url" type="text" required="true">
+				<context>url</context>
+				<label>Central Server URL</label>
+				<description>The WebSocket URL of the central openHAB server, for example
+					wss://central.example.org/ws/remoteopenhab. A URL starting with ws:// is not encrypted and must not be used over
+					the Internet.</description>
 			</parameter>
 		</config-description>
 	</thing-type>

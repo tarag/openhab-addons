@@ -19,6 +19,8 @@ A third usage is for users that would like to keep unchanged an existing openHAB
 
 There is two supported things: the `server` bridge Thing representing a remote openHAB server and the `thing` Thing representing a Thing from the remote openHAB server.
 
+Two additional things are used when the remote openHAB server has to initiate the connection by itself: the `edge` bridge Thing and the `uplink` Thing, described in the section [Connection Initiated by the Remote Server](#connection-initiated-by-the-remote-server).
+
 ## Discovery
 
 All openHAB servers in the local network are automatically discovered (through mDNS) by the binding.
@@ -69,6 +71,45 @@ Setting the `buildTriggerChannels` parameter to false is for the main following 
 - you don't care about the trigger channels of this remote Thing and you don't want the binding to create them locally,
 - you want to define the trigger channels in your configuration file, and only the channels that you will finally need,
 - you want to set a specific channel ID rather than using the channel ID created by the binding.
+
+## Connection Initiated by the Remote Server
+
+A remote openHAB server located behind a NAT or a firewall cannot be reached by the `server` bridge Thing.
+In this case, the remote server (the edge server) can open by itself a connection to this server (the central server).
+The binding must be installed on both servers.
+
+**This feature is under development: the connection is established and monitored, but the items and things of the edge server are not yet available on the central server.**
+
+On the edge server, create an `uplink` Thing with the following configuration parameter:
+
+| Parameter | Required | Description                                                                                    |
+|-----------|----------|------------------------------------------------------------------------------------------------|
+| url       | yes      | WebSocket URL of the central server, for example `wss://central.example.org/ws/remoteopenhab`. |
+
+The edge server is identified by a key pair generated for the `uplink` Thing.
+The public key and its fingerprint are displayed in the properties of the Thing.
+The Thing is OFFLINE with the status detail AUTHORIZATION_PENDING until the central server approves the edge server.
+
+On the central server, the edge server is approved by creating an `edge` bridge Thing:
+
+- Start a scan for the binding: the unknown edge servers trying to connect during the scan are added to the inbox, up to 10 for each scan.
+- Check that the fingerprint of the discovered Thing is the one displayed on the edge server, then approve it.
+
+The `edge` bridge Thing can also be created manually with the following configuration parameter:
+
+| Parameter | Required | Description                                                                       |
+|-----------|----------|-----------------------------------------------------------------------------------|
+| publicKey | yes      | Public key of the edge server, displayed in the properties of its `uplink` Thing. |
+
+The `edge` bridge Thing is ONLINE while the edge server is connected.
+Removing it revokes the approval of the edge server.
+
+Please consider the following when the central server is reachable from the Internet:
+
+- Expose the central server through a reverse proxy providing HTTPS, and only route the exact path `/ws/remoteopenhab` to openHAB.
+- Limit the number of connections and requests per client address on the reverse proxy.
+- Do not enable the automatic approval of the inbox entries, as an unknown edge server would then be approved without any verification.
+- If the implicit user role is disabled in the API security settings of the central server, add the address of the reverse proxy to its trusted networks.
 
 ## Thing Status
 
