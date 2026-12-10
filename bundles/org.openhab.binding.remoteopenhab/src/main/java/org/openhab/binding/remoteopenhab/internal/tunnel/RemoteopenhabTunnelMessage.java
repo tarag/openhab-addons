@@ -33,6 +33,9 @@ public class RemoteopenhabTunnelMessage {
     public static final String TYPE_WELCOME = "welcome";
     public static final String TYPE_PING = "ping";
     public static final String TYPE_PONG = "pong";
+    public static final String TYPE_REQUEST = "request";
+    public static final String TYPE_RESPONSE = "response";
+    public static final String TYPE_EVENT = "event";
 
     public @Nullable String type;
     public @Nullable String nonce;
@@ -40,6 +43,11 @@ public class RemoteopenhabTunnelMessage {
     public @Nullable Integer protocol;
     public @Nullable String instanceId;
     public @Nullable String version;
+    public @Nullable Long id;
+    public @Nullable String method;
+    public @Nullable String path;
+    public @Nullable Integer status;
+    public @Nullable String body;
 
     public static RemoteopenhabTunnelMessage of(String type) {
         RemoteopenhabTunnelMessage message = new RemoteopenhabTunnelMessage();
@@ -66,6 +74,37 @@ public class RemoteopenhabTunnelMessage {
     public static RemoteopenhabTunnelMessage welcome() {
         RemoteopenhabTunnelMessage message = of(TYPE_WELCOME);
         message.protocol = PROTOCOL_VERSION;
+        return message;
+    }
+
+    /**
+     * Builds a request from the central server, expressed with the vocabulary of the openHAB REST API.
+     */
+    public static RemoteopenhabTunnelMessage request(long id, String method, String path, @Nullable String body) {
+        RemoteopenhabTunnelMessage message = of(TYPE_REQUEST);
+        message.id = id;
+        message.method = method;
+        message.path = path;
+        message.body = body;
+        return message;
+    }
+
+    public static RemoteopenhabTunnelMessage response(@Nullable Long id, int status, @Nullable String body) {
+        RemoteopenhabTunnelMessage message = of(TYPE_RESPONSE);
+        message.id = id;
+        message.status = status;
+        message.body = body;
+        return message;
+    }
+
+    /**
+     * Builds the notification of an event of the edge server.
+     *
+     * @param event the event as a JSON object having the same properties as in the event stream of the REST API
+     */
+    public static RemoteopenhabTunnelMessage event(String event) {
+        RemoteopenhabTunnelMessage message = of(TYPE_EVENT);
+        message.body = event;
         return message;
     }
 

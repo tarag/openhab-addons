@@ -20,6 +20,7 @@ import java.net.URISyntaxException;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +34,7 @@ import org.openhab.binding.remoteopenhab.internal.config.RemoteopenhabUplinkConf
 import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelAdapter;
 import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelClientSocket;
 import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelKeys;
+import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelRequestRouter;
 import org.openhab.core.OpenHAB;
 import org.openhab.core.id.InstanceUUID;
 import org.openhab.core.storage.Storage;
@@ -50,7 +52,9 @@ import com.google.gson.Gson;
 import jakarta.servlet.http.HttpServletResponse;
 
 /**
- * The {@link RemoteopenhabUplinkHandler} keeps, on an edge server, a tunnel open to a central openHAB server.
+ * The {@link RemoteopenhabUplinkHandler} keeps, on an edge server, a tunnel open to a central openHAB server. The
+ * central server uses the tunnel to request the items and things of this server, to send commands to its items and
+ * to receive its events.
  *
  * The edge server is identified by a key pair generated for the thing. As long as the central server has not
  * approved its public key, the connection is retried at a short and fixed interval, so that the central server
@@ -64,6 +68,8 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
     private static final Duration APPROVAL_RETRY_DELAY = Duration.ofSeconds(15);
     private static final Duration MIN_RETRY_DELAY = Duration.ofSeconds(5);
     private static final Duration MAX_RETRY_DELAY = Duration.ofMinutes(5);
+    // A tunnel closed sooner is considered as a failed connection attempt
+    private static final Duration STABLE_TUNNEL_DURATION = Duration.ofMinutes(1);
     private static final int RETRY_JITTER_DIVISOR = 5;
 
     private static final String STORAGE_PRIVATE_KEY_SUFFIX = "#privateKey";
@@ -77,6 +83,7 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
     private final WebSocketClient webSocketClient;
     private final Storage<String> keyStorage;
     private final Gson gson;
+    private final RemoteopenhabTunnelRequestRouter requestRouter;
     private final Object lock = new Object();
 
     // Guarded by lock. The status is also updated while holding the lock, so that it always matches the tunnel
@@ -85,13 +92,17 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
     private @Nullable RemoteopenhabTunnelClientSocket socket;
     private @Nullable ScheduledFuture<?> connectJob;
     private Duration retryDelay = MIN_RETRY_DELAY;
+    private @Nullable Instant establishmentTime;
+
+    private volatile boolean allowCommands;
 
     public RemoteopenhabUplinkHandler(Thing thing, WebSocketClient webSocketClient, Storage<String> keyStorage,
-            Gson gson) {
+            Gson gson, RemoteopenhabTunnelRequestRouter requestRouter) {
         super(thing);
         this.webSocketClient = webSocketClient;
         this.keyStorage = keyStorage;
         this.gson = gson;
+        this.requestRouter = requestRouter;
     }
 
     @Override
@@ -109,6 +120,7 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
             updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.config-error-invalid-stored-key");
             return;
         }
+        allowCommands = config.allowCommands;
         String fingerprint = RemoteopenhabTunnelKeys.fingerprint(keyPair.getPublic());
         updateProperty(PROPERTY_FINGERPRINT, fingerprint);
         updateProperty(PROPERTY_PUBLIC_KEY, RemoteopenhabTunnelKeys.encode(keyPair.getPublic()));
@@ -135,6 +147,7 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
             connectJob.cancel(false);
         }
         if (socket != null) {
+            requestRouter.stopEvents(socket);
             socket.close();
         }
         super.dispose();
@@ -157,7 +170,7 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
     public void onTunnelEstablished(RemoteopenhabTunnelClientSocket socket) {
         synchronized (lock) {
             if (socket.equals(this.socket)) {
-                retryDelay = MIN_RETRY_DELAY;
+                establishmentTime = Instant.now();
                 updateStatus(ThingStatus.ONLINE);
             }
         }
@@ -165,9 +178,16 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
 
     @Override
     public void onTunnelClosed(RemoteopenhabTunnelClientSocket socket) {
+        requestRouter.stopEvents(socket);
         synchronized (lock) {
             if (socket.equals(this.socket)) {
                 this.socket = null;
+                Instant establishmentTime = this.establishmentTime;
+                if (establishmentTime != null
+                        && Duration.between(establishmentTime, Instant.now()).compareTo(STABLE_TUNNEL_DURATION) >= 0) {
+                    retryDelay = MIN_RETRY_DELAY;
+                }
+                this.establishmentTime = null;
                 updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, "@text/offline.comm-error-central-disconnected");
                 scheduleConnect(nextRetryDelay());
             }
@@ -184,7 +204,8 @@ public class RemoteopenhabUplinkHandler extends BaseThingHandler implements Remo
             }
             connectJob = null;
             socket = new RemoteopenhabTunnelClientSocket(gson, target.keyPair().getPrivate(), InstanceUUID.get(),
-                    OpenHAB.getVersion(), this, scheduler);
+                    OpenHAB.getVersion(), this,
+                    (request, tunnel) -> requestRouter.route(request, tunnel, allowCommands), scheduler);
             this.socket = socket;
         }
         ClientUpgradeRequest request = new ClientUpgradeRequest(target.uri());

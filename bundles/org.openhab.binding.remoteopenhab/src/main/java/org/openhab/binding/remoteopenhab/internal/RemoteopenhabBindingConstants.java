@@ -48,4 +48,7 @@ public class RemoteopenhabBindingConstants {
     public static final String PROPERTY_PUBLIC_KEY = "publicKey";
     public static final String PROPERTY_EDGE_INSTANCE_ID = "edgeInstanceId";
     public static final String PROPERTY_EDGE_VERSION = "edgeVersion";
+
+    // Source of the commands sent to the items of an edge server on behalf of a central server
+    public static final String TUNNEL_COMMAND_SOURCE = "org.openhab.binding.remoteopenhab";
 }

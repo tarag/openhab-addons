@@ -36,6 +36,9 @@ import org.openhab.binding.remoteopenhab.internal.handler.RemoteopenhabEdgeBridg
 import org.openhab.binding.remoteopenhab.internal.handler.RemoteopenhabThingHandler;
 import org.openhab.binding.remoteopenhab.internal.handler.RemoteopenhabUplinkHandler;
 import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelAdapter;
+import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelRequestRouter;
+import org.openhab.binding.remoteopenhab.internal.tunnel.RemoteopenhabTunnelRestClient;
+import org.openhab.core.common.ThreadPoolManager;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.i18n.LocaleProvider;
 import org.openhab.core.i18n.TranslationProvider;
@@ -97,6 +100,7 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
     private final WebSocketFactory webSocketFactory;
     private final Storage<String> uplinkKeyStorage;
     private final RemoteopenhabTunnelAdapter tunnelAdapter;
+    private final RemoteopenhabTunnelRequestRouter tunnelRequestRouter;
 
     private HttpClient httpClientTrustingCert;
 
@@ -108,7 +112,8 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
             final @Reference RemoteopenhabCommandDescriptionOptionProvider commandDescriptionProvider,
             final @Reference TranslationProvider i18nProvider, final @Reference LocaleProvider localeProvider,
             final @Reference WebSocketFactory webSocketFactory, final @Reference StorageService storageService,
-            final @Reference RemoteopenhabTunnelAdapter tunnelAdapter) {
+            final @Reference RemoteopenhabTunnelAdapter tunnelAdapter,
+            final @Reference RemoteopenhabTunnelRequestRouter tunnelRequestRouter) {
         this.httpClient = httpClientFactory.getCommonHttpClient();
         this.clientBuilder = clientBuilder;
         this.eventSourceFactory = eventSourceFactory;
@@ -122,6 +127,7 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
         this.uplinkKeyStorage = storageService.getStorage(UPLINK_KEY_STORAGE_NAME,
                 RemoteopenhabHandlerFactory.class.getClassLoader());
         this.tunnelAdapter = tunnelAdapter;
+        this.tunnelRequestRouter = tunnelRequestRouter;
 
         SslContextFactory.Client sslContextFactory = new SslContextFactory.Client();
         try {
@@ -234,10 +240,14 @@ public class RemoteopenhabHandlerFactory extends BaseThingHandlerFactory {
                     eventSourceFactory, channelTypeProvider, stateDescriptionProvider, commandDescriptionProvider,
                     jsonParser, i18nProvider, localeProvider);
         } else if (thingTypeUID.equals(RemoteopenhabBindingConstants.BRIDGE_TYPE_EDGE)) {
-            return new RemoteopenhabEdgeBridgeHandler((Bridge) thing, tunnelAdapter);
+            return new RemoteopenhabEdgeBridgeHandler((Bridge) thing, httpClient, channelTypeProvider,
+                    stateDescriptionProvider, commandDescriptionProvider, i18nProvider, localeProvider, tunnelAdapter,
+                    new RemoteopenhabTunnelRestClient(httpClient, clientBuilder, eventSourceFactory, jsonParser,
+                            i18nProvider,
+                            ThreadPoolManager.getScheduledPool(ThreadPoolManager.THREAD_POOL_NAME_COMMON)));
         } else if (thingTypeUID.equals(RemoteopenhabBindingConstants.THING_TYPE_UPLINK)) {
             return new RemoteopenhabUplinkHandler(thing, webSocketFactory.getCommonWebSocketClient(), uplinkKeyStorage,
-                    jsonParser);
+                    jsonParser, tunnelRequestRouter);
         } else if (RemoteopenhabBindingConstants.SUPPORTED_THING_TYPES_UIDS.contains(thingTypeUID)) {
             return new RemoteopenhabThingHandler(thing);
         }

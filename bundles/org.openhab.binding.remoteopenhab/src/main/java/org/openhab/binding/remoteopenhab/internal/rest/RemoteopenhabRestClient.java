@@ -406,6 +406,16 @@ public class RemoteopenhabRestClient {
             return;
         }
 
+        processEvent(name, data);
+    }
+
+    /**
+     * Notifies the listeners about an event of the remote server.
+     *
+     * @param name the name of the inbound event containing the event
+     * @param data the event as a JSON object having the properties type, topic and payload
+     */
+    protected void processEvent(String name, String data) {
         try {
             RemoteopenhabEvent event = jsonParser.fromJson(data, RemoteopenhabEvent.class);
             String itemName;

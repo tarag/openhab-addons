@@ -23,4 +23,5 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 @NonNullByDefault
 public class RemoteopenhabUplinkConfiguration {
     public String url = "";
+    public boolean allowCommands = true;
 }

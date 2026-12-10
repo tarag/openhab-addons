@@ -113,7 +113,8 @@
 		<description>A remote openHAB server which connects by itself to this server, for example because it is located
 			behind
 			a NAT or a firewall. The remote server must have a "Central openHAB Server Connection" thing pointing to
-			this server.</description>
+			this server.
+			You will find one channel for each item defined in the remote server.</description>
 
 		<representation-property>publicKey</representation-property>
 
@@ -130,6 +131,7 @@
 	<thing-type id="thing">
 		<supported-bridge-type-refs>
 			<bridge-type-ref id="server"/>
+			<bridge-type-ref id="edge"/>
 		</supported-bridge-type-refs>
 
 		<label>Remote Thing</label>
@@ -167,6 +169,14 @@
 				<description>The WebSocket URL of the central openHAB server, for example
 					wss://central.example.org/ws/remoteopenhab. A URL starting with ws:// is not encrypted and must not be used over
 					the Internet.</description>
+			</parameter>
+
+			<parameter name="allowCommands" type="boolean">
+				<label>Allow Commands</label>
+				<description>Set it to false to refuse the commands sent by the central server to the items of this server. The
+					central server then only receives the states of the items. Default is true.</description>
+				<default>true</default>
+				<advanced>true</advanced>
 			</parameter>
 		</config-description>
 	</thing-type>

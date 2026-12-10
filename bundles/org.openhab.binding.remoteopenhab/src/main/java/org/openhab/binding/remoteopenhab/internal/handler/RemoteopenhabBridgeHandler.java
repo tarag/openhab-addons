@@ -130,6 +130,20 @@ public class RemoteopenhabBridgeHandler extends BaseBridgeHandler
             RemoteopenhabStateDescriptionOptionProvider stateDescriptionProvider,
             RemoteopenhabCommandDescriptionOptionProvider commandDescriptionProvider, final Gson jsonParser,
             final TranslationProvider i18nProvider, final LocaleProvider localeProvider) {
+        this(bridge, httpClientTrustingCert, channelTypeProvider, stateDescriptionProvider, commandDescriptionProvider,
+                i18nProvider, localeProvider,
+                new RemoteopenhabRestClient(httpClient, clientBuilder, eventSourceFactory, jsonParser, i18nProvider));
+    }
+
+    /**
+     * Creates a handler communicating with the remote openHAB server through the given client.
+     */
+    protected RemoteopenhabBridgeHandler(Bridge bridge, HttpClient httpClientTrustingCert,
+            RemoteopenhabChannelTypeProvider channelTypeProvider,
+            RemoteopenhabStateDescriptionOptionProvider stateDescriptionProvider,
+            RemoteopenhabCommandDescriptionOptionProvider commandDescriptionProvider,
+            final TranslationProvider i18nProvider, final LocaleProvider localeProvider,
+            RemoteopenhabRestClient restClient) {
         super(bridge);
         this.httpClientTrustingCert = httpClientTrustingCert;
         this.channelTypeProvider = channelTypeProvider;
@@ -138,8 +152,7 @@ public class RemoteopenhabBridgeHandler extends BaseBridgeHandler
         this.i18nProvider = i18nProvider;
         this.localeProvider = localeProvider;
         this.bundle = FrameworkUtil.getBundle(this.getClass());
-        this.restClient = new RemoteopenhabRestClient(httpClient, clientBuilder, eventSourceFactory, jsonParser,
-                i18nProvider);
+        this.restClient = restClient;
     }
 
     @Override

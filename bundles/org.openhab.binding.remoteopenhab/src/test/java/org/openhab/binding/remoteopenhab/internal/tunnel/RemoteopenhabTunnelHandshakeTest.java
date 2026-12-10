@@ -22,6 +22,7 @@ import java.security.PrivateKey;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -57,6 +58,8 @@ public class RemoteopenhabTunnelHandshakeTest {
             RemoteopenhabTunnelServerSocket.Listener.class);
     private final RemoteopenhabTunnelClientSocket.Listener clientListener = mock(
             RemoteopenhabTunnelClientSocket.Listener.class);
+    private final RemoteopenhabTunnelClientSocket.RequestHandler requestHandler = mock(
+            RemoteopenhabTunnelClientSocket.RequestHandler.class);
     private final Session serverSession = mock(Session.class);
     private final Session clientSession = mock(Session.class);
     private final AtomicBoolean open = new AtomicBoolean(true);
@@ -72,6 +75,10 @@ public class RemoteopenhabTunnelHandshakeTest {
         doReturn(mock(ScheduledFuture.class)).when(scheduler).schedule(any(Runnable.class), anyLong(), any());
         doReturn(mock(ScheduledFuture.class)).when(scheduler).scheduleWithFixedDelay(any(Runnable.class), anyLong(),
                 anyLong(), any());
+        doAnswer(invocation -> {
+            invocation.<Runnable> getArgument(0).run();
+            return null;
+        }).when(scheduler).execute(any());
         when(serverSession.isOpen()).thenAnswer(invocation -> open.get());
         when(clientSession.isOpen()).thenAnswer(invocation -> open.get());
         when(serverSession.getMaxTextMessageSize()).thenReturn(65536L);
@@ -245,8 +252,141 @@ public class RemoteopenhabTunnelHandshakeTest {
         assertEquals(1, framesFromClient.size(), "Only one challenge must be signed");
     }
 
+    @Test
+    public void requestOfCentralServerIsAnsweredByEdge() throws Exception {
+        when(requestHandler.handleRequest(any(), any())).thenAnswer(invocation -> {
+            RemoteopenhabTunnelMessage request = invocation.getArgument(0);
+            return RemoteopenhabTunnelMessage.response(request.id, 200, request.method + " " + request.path);
+        });
+        connect();
+
+        CompletableFuture<RemoteopenhabTunnelMessage> response = serverSocket.request("GET", "/rest/items", null);
+
+        assertTrue(response.isDone());
+        assertEquals(200, response.get().status);
+        assertEquals("GET /rest/items", response.get().body);
+    }
+
+    @Test
+    public void requestFailsWhenTunnelIsNotEstablished() {
+        serverSocket.onOpen(serverSession);
+
+        CompletableFuture<RemoteopenhabTunnelMessage> response = serverSocket.request("GET", "/rest/items", null);
+
+        assertTrue(response.isCompletedExceptionally());
+        assertEquals(1, framesFromServer.size(), "Only the challenge is expected from the central server");
+    }
+
+    @Test
+    public void pendingRequestFailsWhenTunnelIsClosed() {
+        connectWithSilentEdge();
+        CompletableFuture<RemoteopenhabTunnelMessage> response = serverSocket.request("GET", "/rest/items", null);
+        assertFalse(response.isDone());
+
+        serverSocket.onClose(StatusCode.NORMAL, "Closed by the test");
+
+        assertTrue(response.isCompletedExceptionally());
+    }
+
+    @Test
+    public void pendingRequestsAreLimited() {
+        connectWithSilentEdge();
+        for (int i = 0; i < RemoteopenhabTunnelServerSocket.MAX_PENDING_REQUESTS; i++) {
+            assertFalse(serverSocket.request("GET", "/rest/items", null).isDone());
+        }
+
+        CompletableFuture<RemoteopenhabTunnelMessage> rejected = serverSocket.request("GET", "/rest/items", null);
+
+        assertTrue(rejected.isCompletedExceptionally());
+    }
+
+    @Test
+    public void cancelledRequestIsReleasedAndItsLateResponseIgnored() {
+        connectWithSilentEdge();
+        CompletableFuture<RemoteopenhabTunnelMessage> cancelled = serverSocket.request("GET", "/rest/items", null);
+        RemoteopenhabTunnelMessage request = Objects.requireNonNull(
+                RemoteopenhabTunnelMessage.parse(gson, framesFromServer.get(framesFromServer.size() - 1)));
+        cancelled.cancel(false);
+        for (int i = 0; i < RemoteopenhabTunnelServerSocket.MAX_PENDING_REQUESTS; i++) {
+            assertFalse(serverSocket.request("GET", "/rest/items", null).isDone());
+        }
+
+        serverSocket.onText(gson.toJson(RemoteopenhabTunnelMessage.response(request.id, 200, "late")));
+
+        assertTrue(cancelled.isCancelled());
+        assertTrue(open.get());
+    }
+
+    @Test
+    public void requestBeforeEstablishmentIsRejectedByEdge() {
+        clientSocket.onOpen(clientSession);
+
+        clientSocket.onText(gson.toJson(RemoteopenhabTunnelMessage.request(1, "GET", "/rest/items", null)));
+
+        verify(clientSession).close(eq(StatusCode.POLICY_VIOLATION), any(), any());
+        verify(requestHandler, never()).handleRequest(any(), any());
+    }
+
+    @Test
+    public void concurrentRequestsAreLimitedByEdge() {
+        // The requests are accepted but never executed
+        doNothing().when(scheduler).execute(any());
+        connect();
+        for (int i = 0; i < RemoteopenhabTunnelClientSocket.MAX_CONCURRENT_REQUESTS; i++) {
+            assertFalse(serverSocket.request("GET", "/rest/items", null).isDone());
+        }
+
+        CompletableFuture<RemoteopenhabTunnelMessage> rejected = serverSocket.request("GET", "/rest/items", null);
+
+        assertEquals(503, rejected.join().status);
+    }
+
+    @Test
+    public void eventOfEdgeIsReceivedByCentralServer() {
+        connect();
+
+        clientSocket.sendEvent("{\"type\":\"ItemStateEvent\"}");
+
+        verify(serverListener).onEdgeEvent(serverSocket, "{\"type\":\"ItemStateEvent\"}");
+    }
+
+    @Test
+    public void eventIsNotSentBeforeEstablishment() {
+        clientSocket.onOpen(clientSession);
+
+        clientSocket.sendEvent("{\"type\":\"ItemStateEvent\"}");
+
+        assertTrue(framesFromClient.isEmpty());
+    }
+
+    @Test
+    public void eventBeforeAuthenticationClosesTunnel() {
+        serverSocket.onOpen(serverSession);
+
+        serverSocket.onText(gson.toJson(RemoteopenhabTunnelMessage.event("{}")));
+
+        verify(serverSession).close(eq(StatusCode.POLICY_VIOLATION), any(), any());
+        verify(serverListener, never()).onEdgeEvent(any(), any());
+    }
+
+    @Test
+    public void edgeNotSendingItsEventsFastEnoughDisconnects() {
+        connect();
+        // The frames are accepted but never written
+        doNothing().when(clientSession).sendText(anyString(), any());
+        for (int i = 0; i < RemoteopenhabTunnelClientSocket.MAX_PENDING_EVENTS; i++) {
+            clientSocket.sendEvent("{}");
+        }
+        verify(clientSession, never()).disconnect();
+
+        clientSocket.sendEvent("{}");
+
+        verify(clientSession).disconnect();
+    }
+
     private RemoteopenhabTunnelClientSocket newClientSocket(PrivateKey privateKey) {
-        return new RemoteopenhabTunnelClientSocket(gson, privateKey, INSTANCE_ID, VERSION, clientListener, scheduler);
+        return new RemoteopenhabTunnelClientSocket(gson, privateKey, INSTANCE_ID, VERSION, clientListener,
+                requestHandler, scheduler);
     }
 
     /**
@@ -272,6 +412,17 @@ public class RemoteopenhabTunnelHandshakeTest {
         }).when(serverSession).close(anyInt(), any(), any());
         clientSocket.onOpen(clientSession);
         serverSocket.onOpen(serverSession);
+    }
+
+    /**
+     * Establishes the tunnel, then makes the edge server stop receiving the frames of the central server.
+     */
+    private void connectWithSilentEdge() {
+        connect();
+        doAnswer(invocation -> {
+            framesFromServer.add(invocation.getArgument(0));
+            return null;
+        }).when(serverSession).sendText(anyString(), any());
     }
 
     private Runnable scheduledTask() {

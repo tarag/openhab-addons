@@ -12,6 +12,7 @@
  */
 package org.openhab.binding.remoteopenhab.internal.tunnel;
 
+import java.net.HttpURLConnection;
 import java.security.GeneralSecurityException;
 import java.security.PrivateKey;
 import java.time.Duration;
@@ -19,6 +20,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -38,13 +40,14 @@ import com.google.gson.Gson;
 /**
  * The edge server end of a tunnel to a central server.
  *
- * Once the tunnel is established, a heartbeat detects a central server that became unreachable.
+ * Once the tunnel is established, a heartbeat detects a central server that became unreachable, the requests of the
+ * central server are answered and the events of the edge server can be sent.
  *
  * @author Gautier Taravella - Initial contribution
  */
 @WebSocket
 @NonNullByDefault
-public class RemoteopenhabTunnelClientSocket {
+public class RemoteopenhabTunnelClientSocket implements RemoteopenhabTunnelEventForwarder.Sink {
 
     /**
      * Notified about the state of the tunnel. A tunnel that failed to open is not notified.
@@ -55,8 +58,21 @@ public class RemoteopenhabTunnelClientSocket {
         void onTunnelClosed(RemoteopenhabTunnelClientSocket socket);
     }
 
+    /**
+     * Answers the requests of the central server.
+     */
+    public interface RequestHandler {
+        /**
+         * @return the response to send to the central server
+         */
+        RemoteopenhabTunnelMessage handleRequest(RemoteopenhabTunnelMessage request,
+                RemoteopenhabTunnelClientSocket socket);
+    }
+
     static final Duration HEARTBEAT_INTERVAL = Duration.ofSeconds(20);
     static final Duration IDLE_TIMEOUT = Duration.ofSeconds(60);
+    static final int MAX_CONCURRENT_REQUESTS = 8;
+    static final int MAX_PENDING_EVENTS = 10000;
 
     private final Logger logger = LoggerFactory.getLogger(RemoteopenhabTunnelClientSocket.class);
 
@@ -65,8 +81,11 @@ public class RemoteopenhabTunnelClientSocket {
     private final @Nullable String instanceId;
     private final String version;
     private final Listener listener;
+    private final RequestHandler requestHandler;
     private final ScheduledExecutorService scheduler;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicInteger runningRequests = new AtomicInteger();
+    private final AtomicInteger pendingEvents = new AtomicInteger();
 
     private volatile @Nullable Session session;
     private volatile boolean closeRequested;
@@ -76,12 +95,13 @@ public class RemoteopenhabTunnelClientSocket {
     private volatile @Nullable ScheduledFuture<?> heartbeatJob;
 
     public RemoteopenhabTunnelClientSocket(Gson gson, PrivateKey privateKey, @Nullable String instanceId,
-            String version, Listener listener, ScheduledExecutorService scheduler) {
+            String version, Listener listener, RequestHandler requestHandler, ScheduledExecutorService scheduler) {
         this.gson = gson;
         this.privateKey = privateKey;
         this.instanceId = instanceId;
         this.version = version;
         this.listener = listener;
+        this.requestHandler = requestHandler;
         this.scheduler = scheduler;
     }
 
@@ -106,6 +126,7 @@ public class RemoteopenhabTunnelClientSocket {
             case RemoteopenhabTunnelMessage.TYPE_CHALLENGE -> answerChallenge(message);
             case RemoteopenhabTunnelMessage.TYPE_WELCOME -> handleWelcome(message);
             case RemoteopenhabTunnelMessage.TYPE_PONG -> awaitingPong = false;
+            case RemoteopenhabTunnelMessage.TYPE_REQUEST -> handleRequest(message);
             default -> logger.debug("Ignoring a message of unsupported type from the central server");
         }
     }
@@ -128,6 +149,23 @@ public class RemoteopenhabTunnelClientSocket {
     public void close() {
         closeRequested = true;
         close(StatusCode.NORMAL, "Closed by the edge server");
+    }
+
+    @Override
+    public void sendEvent(String event) {
+        Session session = this.session;
+        if (!established || session == null || !session.isOpen()) {
+            return;
+        }
+        if (pendingEvents.incrementAndGet() > MAX_PENDING_EVENTS) {
+            // The central server does not read the events fast enough; it synchronizes again after reconnecting
+            pendingEvents.decrementAndGet();
+            logger.debug("Too many events are waiting to be sent to the central server");
+            session.disconnect();
+            return;
+        }
+        session.sendText(gson.toJson(RemoteopenhabTunnelMessage.event(event)),
+                Callback.from(pendingEvents::decrementAndGet, e -> pendingEvents.decrementAndGet()));
     }
 
     private void close(int statusCode, String reason) {
@@ -168,6 +206,26 @@ public class RemoteopenhabTunnelClientSocket {
             return;
         }
         listener.onTunnelEstablished(this);
+    }
+
+    private void handleRequest(RemoteopenhabTunnelMessage request) {
+        if (!established) {
+            close(StatusCode.POLICY_VIOLATION, "Unexpected request");
+            return;
+        }
+        if (runningRequests.incrementAndGet() > MAX_CONCURRENT_REQUESTS) {
+            runningRequests.decrementAndGet();
+            send(RemoteopenhabTunnelMessage.response(request.id, HttpURLConnection.HTTP_UNAVAILABLE, null));
+            return;
+        }
+        // The request is not handled by the thread reading the tunnel, so that the heartbeat is not delayed
+        scheduler.execute(() -> {
+            try {
+                send(requestHandler.handleRequest(request, this));
+            } finally {
+                runningRequests.decrementAndGet();
+            }
+        });
     }
 
     private void sendHeartbeat() {

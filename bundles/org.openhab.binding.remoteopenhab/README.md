@@ -78,13 +78,15 @@ A remote openHAB server located behind a NAT or a firewall cannot be reached by 
 In this case, the remote server (the edge server) can open by itself a connection to this server (the central server).
 The binding must be installed on both servers.
 
-**This feature is under development: the connection is established and monitored, but the items and things of the edge server are not yet available on the central server.**
+The `edge` bridge Thing created on the central server then behaves like the `server` bridge Thing: it provides one channel for each item of the edge server and the things of the edge server can be mapped to `thing` Things.
+The central server does not need any API token of the edge server.
 
 On the edge server, create an `uplink` Thing with the following configuration parameter:
 
-| Parameter | Required | Description                                                                                    |
-|-----------|----------|------------------------------------------------------------------------------------------------|
-| url       | yes      | WebSocket URL of the central server, for example `wss://central.example.org/ws/remoteopenhab`. |
+| Parameter     | Required | Description                                                                                                       |
+|---------------|----------|-------------------------------------------------------------------------------------------------------------------|
+| url           | yes      | WebSocket URL of the central server, for example `wss://central.example.org/ws/remoteopenhab`.                    |
+| allowCommands | no       | Set it to false to refuse the commands sent by the central server to the items of the edge server. Default: true. |
 
 The edge server is identified by a key pair generated for the `uplink` Thing.
 The public key and its fingerprint are displayed in the properties of the Thing.
@@ -101,8 +103,11 @@ The `edge` bridge Thing can also be created manually with the following configur
 |-----------|----------|-----------------------------------------------------------------------------------|
 | publicKey | yes      | Public key of the edge server, displayed in the properties of its `uplink` Thing. |
 
-The `edge` bridge Thing is ONLINE while the edge server is connected.
+The `edge` bridge Thing is ONLINE while the edge server is connected and synchronized.
 Removing it revokes the approval of the edge server.
+
+When the connection is lost, the edge server reconnects by itself and the central server reads again the states of all items.
+The events which occurred on the edge server while it was disconnected, such as the events of trigger channels, are not transmitted.
 
 Please consider the following when the central server is reachable from the Internet:
 
@@ -110,6 +115,7 @@ Please consider the following when the central server is reachable from the Inte
 - Limit the number of connections and requests per client address on the reverse proxy.
 - Do not enable the automatic approval of the inbox entries, as an unknown edge server would then be approved without any verification.
 - If the implicit user role is disabled in the API security settings of the central server, add the address of the reverse proxy to its trusted networks.
+  Every request forwarded by the reverse proxy is then granted the user role, which is another reason to only route the path above.
 
 ## Thing Status
 

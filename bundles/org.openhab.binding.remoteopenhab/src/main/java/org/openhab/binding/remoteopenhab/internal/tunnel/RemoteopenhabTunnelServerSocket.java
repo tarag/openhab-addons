@@ -12,12 +12,18 @@
  */
 package org.openhab.binding.remoteopenhab.internal.tunnel;
 
+import java.io.IOException;
 import java.security.PublicKey;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -37,7 +43,8 @@ import com.google.gson.Gson;
 /**
  * The central server end of a tunnel opened by an edge server.
  *
- * The edge server must prove the possession of its private key before any other message is accepted.
+ * The edge server must prove the possession of its private key before any other message is accepted. The central
+ * server can then send requests to the edge server and receives its events.
  *
  * @author Gautier Taravella - Initial contribution
  */
@@ -53,12 +60,20 @@ public class RemoteopenhabTunnelServerSocket {
                 @Nullable String version);
 
         void onEdgeDisconnected(RemoteopenhabTunnelServerSocket socket);
+
+        /**
+         * @param event the event as a JSON object having the same properties as in the event stream of the REST API
+         */
+        void onEdgeEvent(RemoteopenhabTunnelServerSocket socket, String event);
     }
 
     static final Duration AUTHENTICATION_TIMEOUT = Duration.ofSeconds(10);
     static final Duration IDLE_TIMEOUT = Duration.ofSeconds(60);
+    static final int MAX_PENDING_REQUESTS = 32;
 
     private static final long MAX_HANDSHAKE_MESSAGE_SIZE = 4096;
+    // A response can contain the list of all the items of the edge server with their states
+    private static final long MAX_MESSAGE_SIZE = 16 * 1024 * 1024;
 
     private final Logger logger = LoggerFactory.getLogger(RemoteopenhabTunnelServerSocket.class);
 
@@ -68,10 +83,11 @@ public class RemoteopenhabTunnelServerSocket {
     private final ScheduledExecutorService scheduler;
     private final String nonce = RemoteopenhabTunnelKeys.newNonce();
     private final AtomicBoolean disconnected = new AtomicBoolean();
+    private final AtomicLong lastRequestId = new AtomicLong();
+    private final Map<Long, CompletableFuture<RemoteopenhabTunnelMessage>> pendingRequests = new ConcurrentHashMap<>();
 
     private volatile @Nullable Session session;
     private volatile boolean authenticated;
-    private volatile long defaultMaxMessageSize;
     private volatile @Nullable ScheduledFuture<?> authenticationTimeoutJob;
 
     public RemoteopenhabTunnelServerSocket(Gson gson, PublicKey edgeKey, Listener listener,
@@ -85,7 +101,6 @@ public class RemoteopenhabTunnelServerSocket {
     @OnWebSocketOpen
     public void onOpen(Session session) {
         this.session = session;
-        defaultMaxMessageSize = session.getMaxTextMessageSize();
         session.setMaxTextMessageSize(MAX_HANDSHAKE_MESSAGE_SIZE);
         // The idle timeout does not bound the authentication of a peer that keeps the connection busy
         authenticationTimeoutJob = scheduler.schedule(() -> {
@@ -99,14 +114,26 @@ public class RemoteopenhabTunnelServerSocket {
     @OnWebSocketMessage
     public void onText(String frame) {
         RemoteopenhabTunnelMessage message = RemoteopenhabTunnelMessage.parse(gson, frame);
-        if (message == null) {
+        String type = message == null ? null : message.type;
+        if (message == null || type == null) {
             close(StatusCode.POLICY_VIOLATION, "Invalid message");
-        } else if (!authenticated) {
+            return;
+        }
+        if (!authenticated) {
             authenticate(message);
-        } else if (RemoteopenhabTunnelMessage.TYPE_PING.equals(message.type)) {
-            send(RemoteopenhabTunnelMessage.of(RemoteopenhabTunnelMessage.TYPE_PONG));
-        } else {
-            logger.debug("Ignoring a message of unsupported type from the edge server");
+            return;
+        }
+        switch (type) {
+            case RemoteopenhabTunnelMessage.TYPE_PING ->
+                send(RemoteopenhabTunnelMessage.of(RemoteopenhabTunnelMessage.TYPE_PONG));
+            case RemoteopenhabTunnelMessage.TYPE_RESPONSE -> handleResponse(message);
+            case RemoteopenhabTunnelMessage.TYPE_EVENT -> {
+                String event = message.body;
+                if (event != null) {
+                    listener.onEdgeEvent(this, event);
+                }
+            }
+            default -> logger.debug("Ignoring a message of unsupported type from the edge server");
         }
     }
 
@@ -129,6 +156,34 @@ public class RemoteopenhabTunnelServerSocket {
         }
     }
 
+    /**
+     * Sends a request to the edge server.
+     *
+     * @return the future response; it fails if the tunnel is not established, is closed before the response is
+     *         received or has too many pending requests. Cancelling it releases the request.
+     */
+    public CompletableFuture<RemoteopenhabTunnelMessage> request(String method, String path, @Nullable String body) {
+        CompletableFuture<RemoteopenhabTunnelMessage> response = new CompletableFuture<>();
+        if (!authenticated || disconnected.get()) {
+            response.completeExceptionally(new IOException("The tunnel is not established"));
+            return response;
+        }
+        if (pendingRequests.size() >= MAX_PENDING_REQUESTS) {
+            response.completeExceptionally(new IOException("Too many pending requests"));
+            return response;
+        }
+        long id = lastRequestId.incrementAndGet();
+        pendingRequests.put(id, response);
+        response.whenComplete((message, error) -> pendingRequests.remove(id));
+        if (disconnected.get()) {
+            // The tunnel was closed while the request was being registered
+            response.completeExceptionally(new IOException("The tunnel is closed"));
+            return response;
+        }
+        send(RemoteopenhabTunnelMessage.request(id, method, path, body));
+        return response;
+    }
+
     private void authenticate(RemoteopenhabTunnelMessage message) {
         String signature = message.signature;
         Integer protocol = message.protocol;
@@ -147,16 +202,30 @@ public class RemoteopenhabTunnelServerSocket {
         }
         authenticated = true;
         cancelAuthenticationTimeout();
-        session.setMaxTextMessageSize(defaultMaxMessageSize);
+        session.setMaxTextMessageSize(MAX_MESSAGE_SIZE);
         session.setIdleTimeout(IDLE_TIMEOUT);
         send(RemoteopenhabTunnelMessage.welcome());
         listener.onEdgeAuthenticated(this, message.instanceId, message.version);
     }
 
+    private void handleResponse(RemoteopenhabTunnelMessage message) {
+        Long id = message.id;
+        CompletableFuture<RemoteopenhabTunnelMessage> response = id == null ? null : pendingRequests.get(id);
+        if (response == null) {
+            logger.debug("Ignoring a response of the edge server to an unknown or expired request");
+        } else {
+            response.complete(message);
+        }
+    }
+
     private void handleDisconnection() {
         cancelAuthenticationTimeout();
-        if (authenticated && disconnected.compareAndSet(false, true)) {
-            listener.onEdgeDisconnected(this);
+        if (disconnected.compareAndSet(false, true)) {
+            IOException closed = new IOException("The tunnel is closed");
+            List.copyOf(pendingRequests.values()).forEach(response -> response.completeExceptionally(closed));
+            if (authenticated) {
+                listener.onEdgeDisconnected(this);
+            }
         }
     }
 
