@@ -125,6 +125,15 @@
 					"Central
 					openHAB Server Connection" thing of the remote server.</description>
 			</parameter>
+
+			<parameter name="maxMessageSize" type="integer" min="1">
+				<label>Maximum Message Size</label>
+				<description>The maximum size, in megabytes, of the responses and events being received from the remote openHAB
+					server. It bounds the memory used for this server. It has to be raised if the list of the items of the remote
+					server with their states is larger, for example because of images. Default is 32.</description>
+				<default>32</default>
+				<advanced>true</advanced>
+			</parameter>
 		</config-description>
 	</bridge-type>
 

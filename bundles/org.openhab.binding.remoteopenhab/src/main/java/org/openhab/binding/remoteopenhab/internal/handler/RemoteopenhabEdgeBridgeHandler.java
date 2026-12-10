@@ -53,6 +53,8 @@ public class RemoteopenhabEdgeBridgeHandler extends RemoteopenhabBridgeHandler
     // The information declared by an edge server is not trusted
     private static final Pattern EDGE_INFO_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,64}");
 
+    private static final long CHARACTERS_PER_MEGABYTE = 1024 * 1024;
+
     private final RemoteopenhabTunnelAdapter tunnelAdapter;
     private final RemoteopenhabTunnelRestClient tunnelClient;
     private final Object lock = new Object();
@@ -85,12 +87,16 @@ public class RemoteopenhabEdgeBridgeHandler extends RemoteopenhabBridgeHandler
             updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.config-error-invalid-public-key");
             return;
         }
+        if (config.maxMessageSize < 1) {
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.config-error-invalid-max-message-size");
+            return;
+        }
         updateProperty(PROPERTY_FINGERPRINT, RemoteopenhabTunnelKeys.fingerprint(edgeKey));
         synchronized (lock) {
             registeredKey = edgeKey;
             updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, "@text/offline.comm-error-edge-not-connected");
         }
-        if (!tunnelAdapter.registerEdge(edgeKey, this)) {
+        if (!tunnelAdapter.registerEdge(edgeKey, this, config.maxMessageSize * CHARACTERS_PER_MEGABYTE)) {
             synchronized (lock) {
                 registeredKey = null;
                 updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.config-error-duplicate-public-key");

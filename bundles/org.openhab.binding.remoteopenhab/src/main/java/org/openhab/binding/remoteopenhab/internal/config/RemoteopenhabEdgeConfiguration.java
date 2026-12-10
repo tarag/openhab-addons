@@ -25,4 +25,5 @@ public class RemoteopenhabEdgeConfiguration {
     public static final String PUBLIC_KEY = "publicKey";
 
     public String publicKey = "";
+    public int maxMessageSize = 32;
 }

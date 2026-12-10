@@ -50,6 +50,8 @@ public class RemoteopenhabTunnelHandshakeTest {
     private static final String INSTANCE_ID = "5b6b3a3c-7a5f-4d0e-9f5e-0123456789ab";
     private static final String VERSION = "5.3.0";
     private static final String PING_FRAME = "{\"type\":\"ping\"}";
+    private static final int PART_LENGTH = RemoteopenhabTunnelClientSocket.MAX_BODY_PART_LENGTH;
+    private static final long MAX_MESSAGE_LENGTH = 3L * PART_LENGTH + 100;
 
     private final Gson gson = new Gson();
     private final KeyPair edgeKeyPair = RemoteopenhabTunnelKeys.generateKeyPair();
@@ -67,7 +69,7 @@ public class RemoteopenhabTunnelHandshakeTest {
     private final List<String> framesFromClient = new ArrayList<>();
 
     private final RemoteopenhabTunnelServerSocket serverSocket = new RemoteopenhabTunnelServerSocket(gson,
-            edgeKeyPair.getPublic(), serverListener, scheduler);
+            edgeKeyPair.getPublic(), serverListener, scheduler, MAX_MESSAGE_LENGTH);
     private RemoteopenhabTunnelClientSocket clientSocket = newClientSocket(edgeKeyPair.getPrivate());
 
     @BeforeEach
@@ -363,7 +365,7 @@ public class RemoteopenhabTunnelHandshakeTest {
     public void eventBeforeAuthenticationClosesTunnel() {
         serverSocket.onOpen(serverSession);
 
-        serverSocket.onText(gson.toJson(RemoteopenhabTunnelMessage.event("{}")));
+        serverSocket.onText(gson.toJson(RemoteopenhabTunnelMessage.event(1, "{}")));
 
         verify(serverSession).close(eq(StatusCode.POLICY_VIOLATION), any(), any());
         verify(serverListener, never()).onEdgeEvent(any(), any());
@@ -382,6 +384,111 @@ public class RemoteopenhabTunnelHandshakeTest {
         clientSocket.sendEvent("{}");
 
         verify(clientSession).disconnect();
+    }
+
+    @Test
+    public void longResponseIsSentAsSeveralFrames() {
+        String body = "x".repeat(3 * PART_LENGTH + 10);
+        when(requestHandler.handleRequest(any(), any())).thenAnswer(invocation -> RemoteopenhabTunnelMessage
+                .response(invocation.<RemoteopenhabTunnelMessage> getArgument(0).id, 200, body));
+        connect();
+        int framesBefore = framesFromClient.size();
+
+        RemoteopenhabTunnelMessage response = serverSocket.request("GET", "/rest/items", null).join();
+
+        assertEquals(4, framesFromClient.size() - framesBefore);
+        assertEquals(200, response.status);
+        assertEquals(body, response.body);
+        assertNull(response.more);
+    }
+
+    @Test
+    public void tooLongResponseFailsTheRequestAndKeepsTheTunnel() {
+        when(requestHandler.handleRequest(any(), any())).thenAnswer(invocation -> {
+            RemoteopenhabTunnelMessage request = invocation.getArgument(0);
+            int length = "/big".equals(request.path) ? 4 * PART_LENGTH : 10;
+            return RemoteopenhabTunnelMessage.response(request.id, 200, "x".repeat(length));
+        });
+        connect();
+
+        CompletableFuture<RemoteopenhabTunnelMessage> tooLong = serverSocket.request("GET", "/big", null);
+        CompletableFuture<RemoteopenhabTunnelMessage> next = serverSocket.request("GET", "/small", null);
+
+        assertTrue(tooLong.isCompletedExceptionally());
+        assertEquals("x".repeat(10), next.join().body);
+        assertTrue(open.get());
+    }
+
+    @Test
+    public void partsOfSeveralResponsesCanBeInterleaved() {
+        connectWithSilentEdge();
+        CompletableFuture<RemoteopenhabTunnelMessage> first = serverSocket.request("GET", "/first", null);
+        CompletableFuture<RemoteopenhabTunnelMessage> second = serverSocket.request("GET", "/second", null);
+        long firstId = lastRequestId() - 1;
+        long secondId = lastRequestId();
+
+        serverSocket.onText(part(RemoteopenhabTunnelMessage.response(firstId, 200, "first "), true));
+        serverSocket.onText(part(RemoteopenhabTunnelMessage.response(secondId, 200, "second "), true));
+        serverSocket.onText(part(RemoteopenhabTunnelMessage.response(secondId, 200, "response"), false));
+        assertFalse(first.isDone());
+        serverSocket.onText(part(RemoteopenhabTunnelMessage.response(firstId, 200, "response"), false));
+
+        assertEquals("first response", first.join().body);
+        assertEquals("second response", second.join().body);
+    }
+
+    @Test
+    public void partsOfAnExpiredRequestDoNotUseTheMessageBudget() {
+        connectWithSilentEdge();
+        CompletableFuture<RemoteopenhabTunnelMessage> expired = serverSocket.request("GET", "/expired", null);
+        long expiredId = lastRequestId();
+        serverSocket
+                .onText(part(RemoteopenhabTunnelMessage.response(expiredId, 200, "x".repeat(3 * PART_LENGTH)), true));
+        expired.cancel(false);
+        serverSocket.onText(part(RemoteopenhabTunnelMessage.response(expiredId, 200, "x".repeat(PART_LENGTH)), true));
+
+        CompletableFuture<RemoteopenhabTunnelMessage> next = serverSocket.request("GET", "/next", null);
+        serverSocket.onText(
+                part(RemoteopenhabTunnelMessage.response(lastRequestId(), 200, "x".repeat(3 * PART_LENGTH)), true));
+        serverSocket.onText(part(RemoteopenhabTunnelMessage.response(lastRequestId(), 200, "end"), false));
+
+        assertEquals(3 * PART_LENGTH + 3, Objects.requireNonNull(next.join().body).length());
+    }
+
+    @Test
+    public void tooLongRequestIsNotSent() {
+        connect();
+        int framesBefore = framesFromServer.size();
+
+        CompletableFuture<RemoteopenhabTunnelMessage> response = serverSocket.request("POST", "/rest/items/Text",
+                "x".repeat(RemoteopenhabTunnelServerSocket.MAX_REQUEST_BODY_LENGTH + 1));
+
+        assertTrue(response.isCompletedExceptionally());
+        assertEquals(framesBefore, framesFromServer.size());
+    }
+
+    @Test
+    public void longEventIsSentAsSeveralFrames() {
+        connect();
+        String event = "{\"payload\":\"" + "x".repeat(2 * PART_LENGTH) + "\"}";
+
+        clientSocket.sendEvent(event);
+        clientSocket.sendEvent("{}");
+
+        verify(serverListener).onEdgeEvent(serverSocket, event);
+        verify(serverListener).onEdgeEvent(serverSocket, "{}");
+    }
+
+    @Test
+    public void tooLongEventIsIgnoredAndTheFollowingEventsAreReceived() {
+        connect();
+
+        clientSocket.sendEvent("x".repeat(4 * PART_LENGTH));
+        clientSocket.sendEvent("{}");
+
+        verify(serverListener, times(1)).onEdgeEvent(any(), any());
+        verify(serverListener).onEdgeEvent(serverSocket, "{}");
+        assertTrue(open.get());
     }
 
     private RemoteopenhabTunnelClientSocket newClientSocket(PrivateKey privateKey) {
@@ -423,6 +530,16 @@ public class RemoteopenhabTunnelHandshakeTest {
             framesFromServer.add(invocation.getArgument(0));
             return null;
         }).when(serverSession).sendText(anyString(), any());
+    }
+
+    private long lastRequestId() {
+        return Objects.requireNonNull(Objects.requireNonNull(
+                RemoteopenhabTunnelMessage.parse(gson, framesFromServer.get(framesFromServer.size() - 1))).id);
+    }
+
+    private String part(RemoteopenhabTunnelMessage message, boolean more) {
+        message.more = more ? Boolean.TRUE : null;
+        return gson.toJson(message);
     }
 
     private Runnable scheduledTask() {

@@ -99,9 +99,14 @@ On the central server, the edge server is approved by creating an `edge` bridge 
 
 The `edge` bridge Thing can also be created manually with the following configuration parameter:
 
-| Parameter | Required | Description                                                                       |
-|-----------|----------|-----------------------------------------------------------------------------------|
-| publicKey | yes      | Public key of the edge server, displayed in the properties of its `uplink` Thing. |
+| Parameter      | Required | Description                                                                                               |
+|----------------|----------|-----------------------------------------------------------------------------------------------------------|
+| publicKey      | yes      | Public key of the edge server, displayed in the properties of its `uplink` Thing.                         |
+| maxMessageSize | no       | Maximum size, in megabytes, of the responses and events being received from the edge server. Default: 32. |
+
+The `maxMessageSize` parameter bounds the memory used by the central server for an edge server.
+It has to be raised when the list of the items of the edge server with their states is larger, for example because of images.
+In this case, the bridge stays OFFLINE and a warning is logged on the central server.
 
 The `edge` bridge Thing is ONLINE while the edge server is connected and synchronized.
 Removing it revokes the approval of the edge server.
@@ -116,6 +121,34 @@ Please consider the following when the central server is reachable from the Inte
 - Do not enable the automatic approval of the inbox entries, as an unknown edge server would then be approved without any verification.
 - If the implicit user role is disabled in the API security settings of the central server, add the address of the reverse proxy to its trusted networks.
   Every request forwarded by the reverse proxy is then granted the user role, which is another reason to only route the path above.
+
+Example of configuration for nginx, to adapt to the number of edge servers:
+
+```nginx
+limit_req_zone $binary_remote_addr zone=edges:1m rate=2r/s;
+limit_conn_zone $binary_remote_addr zone=tunnels:1m;
+
+server {
+    listen 443 ssl;
+    server_name central.example.org;
+    ssl_certificate /etc/ssl/central.example.org.crt;
+    ssl_certificate_key /etc/ssl/central.example.org.key;
+
+    location = /ws/remoteopenhab {
+        limit_req zone=edges burst=5 nodelay;
+        limit_conn tunnels 10;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+    }
+
+    location / {
+        return 404;
+    }
+}
+```
 
 ## Thing Status
 

@@ -12,6 +12,10 @@
  */
 package org.openhab.binding.remoteopenhab.internal.tunnel;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 
@@ -48,6 +52,7 @@ public class RemoteopenhabTunnelMessage {
     public @Nullable String path;
     public @Nullable Integer status;
     public @Nullable String body;
+    public @Nullable Boolean more;
 
     public static RemoteopenhabTunnelMessage of(String type) {
         RemoteopenhabTunnelMessage message = new RemoteopenhabTunnelMessage();
@@ -100,12 +105,45 @@ public class RemoteopenhabTunnelMessage {
     /**
      * Builds the notification of an event of the edge server.
      *
+     * @param id an identifier of the event, unique for the tunnel
      * @param event the event as a JSON object having the same properties as in the event stream of the REST API
      */
-    public static RemoteopenhabTunnelMessage event(String event) {
+    public static RemoteopenhabTunnelMessage event(long id, String event) {
         RemoteopenhabTunnelMessage message = of(TYPE_EVENT);
+        message.id = id;
         message.body = event;
         return message;
+    }
+
+    /**
+     * Splits a response or an event whose body is too long to be sent as a single frame.
+     *
+     * @param maxBodyLength the maximum number of characters of the body of each part
+     * @return the parts to send in this order: they share the identifier of this message and all of them except the
+     *         last one are marked as being followed by more parts
+     */
+    public List<RemoteopenhabTunnelMessage> split(int maxBodyLength) {
+        String body = this.body;
+        if (body == null || body.length() <= maxBodyLength) {
+            return List.of(this);
+        }
+        List<RemoteopenhabTunnelMessage> parts = new ArrayList<>();
+        int start = 0;
+        while (start < body.length()) {
+            int end = Math.min(start + maxBodyLength, body.length());
+            // The two halves of a character outside the Basic Multilingual Plane cannot be encoded separately
+            if (end < body.length() && Character.isHighSurrogate(body.charAt(end - 1))) {
+                end--;
+            }
+            RemoteopenhabTunnelMessage part = of(Objects.requireNonNull(type));
+            part.id = id;
+            part.status = status;
+            part.body = body.substring(start, end);
+            part.more = end < body.length() ? Boolean.TRUE : null;
+            parts.add(part);
+            start = end;
+        }
+        return parts;
     }
 
     /**

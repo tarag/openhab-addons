@@ -54,12 +54,15 @@ public class RemoteopenhabTunnelAdapter implements WebSocketAdapter {
 
     private static final int MAX_ENCODED_KEY_LENGTH = 128;
 
+    private record Edge(RemoteopenhabTunnelServerSocket.Listener listener, long maxMessageLength) {
+    }
+
     private final Logger logger = LoggerFactory.getLogger(RemoteopenhabTunnelAdapter.class);
 
     private final Gson gson = new Gson();
     private final ScheduledExecutorService scheduler = ThreadPoolManager
             .getScheduledPool(ThreadPoolManager.THREAD_POOL_NAME_COMMON);
-    private final Map<String, RemoteopenhabTunnelServerSocket.Listener> edges = new ConcurrentHashMap<>();
+    private final Map<String, Edge> edges = new ConcurrentHashMap<>();
 
     private volatile @Nullable Consumer<PublicKey> pairingListener;
 
@@ -71,14 +74,18 @@ public class RemoteopenhabTunnelAdapter implements WebSocketAdapter {
     /**
      * Registers the edge server allowed to open a tunnel with the given public key.
      *
+     * @param maxMessageLength the maximum number of characters of the responses and events being received from the
+     *            edge server
      * @return false if the public key is already registered
      */
-    public boolean registerEdge(PublicKey edgeKey, RemoteopenhabTunnelServerSocket.Listener listener) {
-        return edges.putIfAbsent(RemoteopenhabTunnelKeys.encode(edgeKey), listener) == null;
+    public boolean registerEdge(PublicKey edgeKey, RemoteopenhabTunnelServerSocket.Listener listener,
+            long maxMessageLength) {
+        return edges.putIfAbsent(RemoteopenhabTunnelKeys.encode(edgeKey), new Edge(listener, maxMessageLength)) == null;
     }
 
     public void unregisterEdge(PublicKey edgeKey, RemoteopenhabTunnelServerSocket.Listener listener) {
-        edges.remove(RemoteopenhabTunnelKeys.encode(edgeKey), listener);
+        edges.computeIfPresent(RemoteopenhabTunnelKeys.encode(edgeKey),
+                (key, edge) -> edge.listener().equals(listener) ? null : edge);
     }
 
     /**
@@ -101,8 +108,8 @@ public class RemoteopenhabTunnelAdapter implements WebSocketAdapter {
                 servletUpgradeResponse.sendError(HttpServletResponse.SC_BAD_REQUEST, "Missing or invalid edge key");
                 return null;
             }
-            RemoteopenhabTunnelServerSocket.Listener listener = edges.get(RemoteopenhabTunnelKeys.encode(edgeKey));
-            if (listener == null) {
+            Edge edge = edges.get(RemoteopenhabTunnelKeys.encode(edgeKey));
+            if (edge == null) {
                 Consumer<PublicKey> pairingListener = this.pairingListener;
                 if (pairingListener != null) {
                     pairingListener.accept(edgeKey);
@@ -110,7 +117,8 @@ public class RemoteopenhabTunnelAdapter implements WebSocketAdapter {
                 servletUpgradeResponse.sendForbidden("Edge server not approved");
                 return null;
             }
-            return new RemoteopenhabTunnelServerSocket(gson, edgeKey, listener, scheduler);
+            return new RemoteopenhabTunnelServerSocket(gson, edgeKey, edge.listener(), scheduler,
+                    edge.maxMessageLength());
         } catch (IOException e) {
             logger.debug("Failed to refuse a tunnel request from {}: {}",
                     servletUpgradeRequest.getRemoteSocketAddress(), e.getMessage());

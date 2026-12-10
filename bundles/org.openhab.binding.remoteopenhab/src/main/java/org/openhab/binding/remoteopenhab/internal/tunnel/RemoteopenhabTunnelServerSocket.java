@@ -15,8 +15,11 @@ package org.openhab.binding.remoteopenhab.internal.tunnel;
 import java.io.IOException;
 import java.security.PublicKey;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -71,9 +74,12 @@ public class RemoteopenhabTunnelServerSocket {
     static final Duration IDLE_TIMEOUT = Duration.ofSeconds(60);
     static final int MAX_PENDING_REQUESTS = 32;
 
+    // The edge server end only accepts short requests
+    static final int MAX_REQUEST_BODY_LENGTH = 128 * 1024;
+
     private static final long MAX_HANDSHAKE_MESSAGE_SIZE = 4096;
-    // A response can contain the list of all the items of the edge server with their states
-    private static final long MAX_MESSAGE_SIZE = 16 * 1024 * 1024;
+    // The edge server sends a long response or event as several frames
+    private static final long MAX_FRAME_SIZE = 2 * 1024 * 1024;
 
     private final Logger logger = LoggerFactory.getLogger(RemoteopenhabTunnelServerSocket.class);
 
@@ -81,21 +87,33 @@ public class RemoteopenhabTunnelServerSocket {
     private final PublicKey edgeKey;
     private final Listener listener;
     private final ScheduledExecutorService scheduler;
+    private final long maxMessageLength;
     private final String nonce = RemoteopenhabTunnelKeys.newNonce();
     private final AtomicBoolean disconnected = new AtomicBoolean();
     private final AtomicLong lastRequestId = new AtomicLong();
     private final Map<Long, CompletableFuture<RemoteopenhabTunnelMessage>> pendingRequests = new ConcurrentHashMap<>();
 
+    // Only used by the thread reading the tunnel
+    private final Map<String, StringBuilder> partialBodies = new HashMap<>();
+    private final Set<String> ignoredMessages = new HashSet<>();
+    private long partialBodiesLength;
+    private boolean tooLongMessageReported;
+
     private volatile @Nullable Session session;
     private volatile boolean authenticated;
     private volatile @Nullable ScheduledFuture<?> authenticationTimeoutJob;
 
+    /**
+     * @param maxMessageLength the maximum number of characters of the responses and events being received from the
+     *            edge server; it bounds the memory used for an edge server
+     */
     public RemoteopenhabTunnelServerSocket(Gson gson, PublicKey edgeKey, Listener listener,
-            ScheduledExecutorService scheduler) {
+            ScheduledExecutorService scheduler, long maxMessageLength) {
         this.gson = gson;
         this.edgeKey = edgeKey;
         this.listener = listener;
         this.scheduler = scheduler;
+        this.maxMessageLength = maxMessageLength;
     }
 
     @OnWebSocketOpen
@@ -128,7 +146,7 @@ public class RemoteopenhabTunnelServerSocket {
                 send(RemoteopenhabTunnelMessage.of(RemoteopenhabTunnelMessage.TYPE_PONG));
             case RemoteopenhabTunnelMessage.TYPE_RESPONSE -> handleResponse(message);
             case RemoteopenhabTunnelMessage.TYPE_EVENT -> {
-                String event = message.body;
+                String event = assemble(message);
                 if (event != null) {
                     listener.onEdgeEvent(this, event);
                 }
@@ -168,6 +186,10 @@ public class RemoteopenhabTunnelServerSocket {
             response.completeExceptionally(new IOException("The tunnel is not established"));
             return response;
         }
+        if (body != null && body.length() > MAX_REQUEST_BODY_LENGTH) {
+            response.completeExceptionally(new IOException("The request is too long"));
+            return response;
+        }
         if (pendingRequests.size() >= MAX_PENDING_REQUESTS) {
             response.completeExceptionally(new IOException("Too many pending requests"));
             return response;
@@ -202,7 +224,7 @@ public class RemoteopenhabTunnelServerSocket {
         }
         authenticated = true;
         cancelAuthenticationTimeout();
-        session.setMaxTextMessageSize(MAX_MESSAGE_SIZE);
+        session.setMaxTextMessageSize(MAX_FRAME_SIZE);
         session.setIdleTimeout(IDLE_TIMEOUT);
         send(RemoteopenhabTunnelMessage.welcome());
         listener.onEdgeAuthenticated(this, message.instanceId, message.version);
@@ -211,10 +233,82 @@ public class RemoteopenhabTunnelServerSocket {
     private void handleResponse(RemoteopenhabTunnelMessage message) {
         Long id = message.id;
         CompletableFuture<RemoteopenhabTunnelMessage> response = id == null ? null : pendingRequests.get(id);
+        String key = getPartialBodyKey(message);
+        boolean more = Boolean.TRUE.equals(message.more);
         if (response == null) {
             logger.debug("Ignoring a response of the edge server to an unknown or expired request");
-        } else {
+            discardPartialBody(key);
+            if (!more) {
+                ignoredMessages.remove(key);
+            }
+            return;
+        }
+        String body = assemble(message);
+        if (body != null) {
+            message.body = body;
+            message.more = null;
             response.complete(message);
+        } else if (!more || ignoredMessages.contains(key)) {
+            response.completeExceptionally(new IOException("The response is too long"));
+        }
+    }
+
+    /**
+     * Gathers the parts of a response or an event sent as several frames.
+     *
+     * @return the complete body, or null if more parts are expected or if the message is too long
+     */
+    private @Nullable String assemble(RemoteopenhabTunnelMessage message) {
+        String part = message.body;
+        boolean more = Boolean.TRUE.equals(message.more);
+        String key = getPartialBodyKey(message);
+        if (ignoredMessages.contains(key)) {
+            if (!more) {
+                ignoredMessages.remove(key);
+            }
+            return null;
+        }
+        StringBuilder partialBody = partialBodies.get(key);
+        if (partialBody == null && !more) {
+            return part == null ? "" : part;
+        }
+        int partLength = part == null ? 0 : part.length();
+        if (partialBodiesLength + partLength > maxMessageLength) {
+            discardPartialBody(key);
+            if (more) {
+                ignoredMessages.add(key);
+            }
+            if (tooLongMessageReported) {
+                logger.debug("Ignoring a message of the edge server exceeding the maximum message size");
+            } else {
+                tooLongMessageReported = true;
+                logger.warn(
+                        "A message of the edge server {} is ignored because it exceeds {} characters. Consider raising the maximum message size of its bridge.",
+                        RemoteopenhabTunnelKeys.fingerprint(edgeKey), maxMessageLength);
+            }
+            return null;
+        }
+        if (partialBody == null) {
+            partialBody = new StringBuilder();
+            partialBodies.put(key, partialBody);
+        }
+        partialBody.append(part == null ? "" : part);
+        partialBodiesLength += partLength;
+        if (more) {
+            return null;
+        }
+        discardPartialBody(key);
+        return partialBody.toString();
+    }
+
+    private String getPartialBodyKey(RemoteopenhabTunnelMessage message) {
+        return message.type + ":" + message.id;
+    }
+
+    private void discardPartialBody(String key) {
+        StringBuilder partialBody = partialBodies.remove(key);
+        if (partialBody != null) {
+            partialBodiesLength -= partialBody.length();
         }
     }
 

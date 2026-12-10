@@ -21,6 +21,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -73,6 +74,12 @@ public class RemoteopenhabTunnelClientSocket implements RemoteopenhabTunnelEvent
     static final Duration IDLE_TIMEOUT = Duration.ofSeconds(60);
     static final int MAX_CONCURRENT_REQUESTS = 8;
     static final int MAX_PENDING_EVENTS = 10000;
+    // A longer body is sent in several frames. Once encoded, a frame stays far below MAX_FRAME_SIZE of the central
+    // server end, even if every character of the body needs to be escaped.
+    static final int MAX_BODY_PART_LENGTH = 256 * 1024;
+
+    // The requests of the central server are short, except a command containing a long text
+    private static final long MAX_FRAME_SIZE = 1024 * 1024;
 
     private final Logger logger = LoggerFactory.getLogger(RemoteopenhabTunnelClientSocket.class);
 
@@ -86,6 +93,7 @@ public class RemoteopenhabTunnelClientSocket implements RemoteopenhabTunnelEvent
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicInteger runningRequests = new AtomicInteger();
     private final AtomicInteger pendingEvents = new AtomicInteger();
+    private final AtomicLong lastEventId = new AtomicLong();
 
     private volatile @Nullable Session session;
     private volatile boolean closeRequested;
@@ -109,6 +117,7 @@ public class RemoteopenhabTunnelClientSocket implements RemoteopenhabTunnelEvent
     public void onOpen(Session session) {
         this.session = session;
         session.setIdleTimeout(IDLE_TIMEOUT);
+        session.setMaxTextMessageSize(MAX_FRAME_SIZE);
         if (closeRequested) {
             close();
         }
@@ -157,15 +166,18 @@ public class RemoteopenhabTunnelClientSocket implements RemoteopenhabTunnelEvent
         if (!established || session == null || !session.isOpen()) {
             return;
         }
-        if (pendingEvents.incrementAndGet() > MAX_PENDING_EVENTS) {
-            // The central server does not read the events fast enough; it synchronizes again after reconnecting
-            pendingEvents.decrementAndGet();
-            logger.debug("Too many events are waiting to be sent to the central server");
-            session.disconnect();
-            return;
+        for (RemoteopenhabTunnelMessage part : RemoteopenhabTunnelMessage.event(lastEventId.incrementAndGet(), event)
+                .split(MAX_BODY_PART_LENGTH)) {
+            if (pendingEvents.incrementAndGet() > MAX_PENDING_EVENTS) {
+                // The central server does not read the events fast enough; it synchronizes again after reconnecting
+                pendingEvents.decrementAndGet();
+                logger.debug("Too many events are waiting to be sent to the central server");
+                session.disconnect();
+                return;
+            }
+            session.sendText(gson.toJson(part),
+                    Callback.from(pendingEvents::decrementAndGet, e -> pendingEvents.decrementAndGet()));
         }
-        session.sendText(gson.toJson(RemoteopenhabTunnelMessage.event(event)),
-                Callback.from(pendingEvents::decrementAndGet, e -> pendingEvents.decrementAndGet()));
     }
 
     private void close(int statusCode, String reason) {
@@ -221,7 +233,7 @@ public class RemoteopenhabTunnelClientSocket implements RemoteopenhabTunnelEvent
         // The request is not handled by the thread reading the tunnel, so that the heartbeat is not delayed
         scheduler.execute(() -> {
             try {
-                send(requestHandler.handleRequest(request, this));
+                requestHandler.handleRequest(request, this).split(MAX_BODY_PART_LENGTH).forEach(this::send);
             } finally {
                 runningRequests.decrementAndGet();
             }
